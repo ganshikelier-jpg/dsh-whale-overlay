@@ -1,0 +1,369 @@
+<!doctype html>
+<!--
+  dsh-whale-overlay — 浮窗外壳页
+  由 DSH 桌面外壳以 dsh-app://app/?dshw-overlay=1 加载（同一 origin，共享会话与 localStorage）。
+
+  这个页面只做三件事：
+    1. 提供一个 #root，里面放 composer 占位元素 —— 原版 whale-widget.js 的挂载自检要求
+       （whale-widget.js:16-33 的 dshwIsChatRoot，调用点 :49 / :54）。
+    2. 加载原版挂件脚本（由插件路由 /dsh-whale/widget.js 现读现发，插件零改动）。
+    3. 把「鲸鱼是否真的挂上了」回报给主进程；一直失败就撤掉浮窗，
+       免得在你的屏幕上留一层看不见的玻璃罩。
+  页面本身不实现挂件的任何逻辑。
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>dsh-whale-overlay</title>
+<style>
+  /* 整页透明：浮窗是 transparent 窗口，任何不透明底色都会变成遮挡屏幕的一块板子 */
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent !important;
+    background-image: none !important;
+    overflow: hidden !important;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  /* 鲸鱼搬家后，浮窗里的鲸鱼要钉死在窗口右下角。
+     原版拖动会改 left/top（窗口内移动），和浮窗的「搬窗口」叠加导致抖动/瞬移；
+     这里用 !important 覆盖，让鲸鱼永远贴右下角，只有窗口本身移动。 */
+  .dshwv-root {
+    left: auto !important;
+    top: auto !important;
+    right: 0 !important;
+    bottom: 0 !important;
+  }
+  /* composer 占位：必须真实存在（挂件认 data-composer-input），但绝不能出现在画面上 */
+  #dshw-overlay-composer {
+    position: fixed;
+    left: -10000px;
+    top: -10000px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+  }
+  /* ── 弹窗/浮层可点击性（2026-10-22 修 B9）────────────────────────────────
+     `pointer-events` 是**继承属性**。本页 html/body 必须是 `none`（空白处要穿透给
+     下层窗口），而挂件里所有「body 级浮层」自己都没写 pointer-events，于是全部继承成
+     `none` —— 现象就是：右键菜单里那些居中弹窗画得出来，但鼠标点不到、关不掉
+     （还进不了 hitBox，主进程继续当它是空白，点击直接穿透）。
+     主窗口的 body 是默认 `auto`，所以这个病只在浮窗里犯。
+     下面只补「靠 display:none / 挂载卸载 控制显隐」的层；
+     `.dshwv-menu` 刻意不补 —— 它是靠 pointer-events 关点击的，补了会变成隐形陷阱
+     （whale-widget.js:658/659、:3130 的注释就是这个意思）。 */
+  .dshwv-bubmask,
+  .dshwv-framemask,
+  .dshwv-audiomask,
+  .dshwv-cropmask,
+  .dshwv-gifmask,
+  .dshwv-confirmmask,
+  .dshwv-snapmask,
+  .dshwv-usage-mask,
+  .dshwv-resmask,
+  .dshwv-rolelist,
+  .dshwv-audiolist,
+  .dshwv-slotlist,
+  .dshwv-qedit,
+  .dshwv-usagepanel,
+  .dshwv-tplhelp,
+  .dshwv-custmenu {
+    pointer-events: auto !important;
+  }
+
+  /* 状态角标：让你一眼看出浮窗是活的。
+     window.__dshwOverlayDebug 为 true 时显示绿点，挂载失败时显示红点并停留。 */
+  #dshw-overlay-badge {
+    position: fixed;
+    left: 6px;
+    top: 6px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: none;
+    z-index: 2147483647;
+    pointer-events: none;
+  }
+  #dshw-overlay-badge.dshw-ok { display: block; background: #22c55e; }
+  #dshw-overlay-badge.dshw-fail { display: block; background: #ef4444; }
+</style>
+</head>
+<body>
+  <!-- 挂件自检读的是 document.getElementById('root') 内部，所以占位必须嵌在 #root 里 -->
+  <div id="root">
+    <div id="dshw-overlay-composer">
+      <div data-composer-input="true" contenteditable="false" role="textbox" aria-multiline="true"></div>
+      <textarea tabindex="-1" aria-hidden="true"></textarea>
+    </div>
+  </div>
+  <div id="dshw-overlay-badge"></div>
+
+  <!-- WorkBuddy 桥（必须在 widget.js 之前装上：挂件启动即开始每秒轮询）。
+       做法是包一层 fetch，把外部状态合并进挂件自己的两个接口 —— 挂件以为收到的是 DSH 宿主事件，
+       于是气泡、音效、去重、设置里的开关全部走它原生那套，whale-widget.js 一行都不用改。
+       状态由 bridge/wb-whale-bridge.mjs 从 WorkBuddy hooks 写进 wb-state.json，
+       这里再经 dsh-app://app/__wb/state.json（主进程补丁新增的分支）读出来。 -->
+  <script>
+  (function () {
+    var STATE_URL = '/__wb/state.json'
+    var STATE = { pending: null, lastTurn: null }
+    var PENDING_TTL = 20 * 60 * 1000
+    var nativeFetch = window.fetch ? window.fetch.bind(window) : null
+    if (!nativeFetch) return
+
+    function jsonResponse(data) {
+      return new Response(JSON.stringify(data), {
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+      })
+    }
+
+    function pull() {
+      try {
+        nativeFetch(STATE_URL, { cache: 'no-store' })
+          .then(function (r) { return r.json() })
+          .then(function (d) { if (d && typeof d === 'object') STATE = d })
+          .catch(function () {})
+      } catch (err) {}
+    }
+    pull()
+    setInterval(pull, 1000)
+
+    function externalPending() {
+      var p = STATE && STATE.pending
+      if (!p || !p.kind) return null
+      var age = Date.now() - (Number(p.ts) || 0)
+      if (age > PENDING_TTL || age < 0) return null
+      return p
+    }
+
+    var inited = false
+    var wbInited = false
+    var lastDshSeq = 0
+    var lastWbSeq = 0
+    var emittedSeq = 0
+    // 消耗泡模板里那一行「来源」：DSH 自己的算大肥鱼，WorkBuddy 的算 WB CN（国际版以后叫 WB AI）。
+    // 模板行是 div.dshwv-trow，渲染后把占位文字（「新内容」或 {client}）替换掉。
+    var SOURCE_LABELS = { dsh: '大肥鱼', wb: 'WB CN', 'wb-ai': 'WB AI' }
+    var lastSource = 'dsh'
+
+    function nextSeq() {
+      emittedSeq = Math.max(Date.now(), emittedSeq + 1)
+      return emittedSeq
+    }
+
+    // 排查用：window.__wbBridge.state() 能看到桥当前读到的状态
+    window.__wbBridge = {
+      state: function () { return STATE },
+      pull: pull
+    }
+
+    window.fetch = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url) || ''
+      var path = String(url).split('?')[0]
+      var isWait = /\/dsh-whale\/wait\.json$/.test(path)
+      var isTurn = /\/dsh-whale\/last-turn\.json$/.test(path)
+      if (!isWait && !isTurn) return nativeFetch(input, init)
+      return nativeFetch(input, init).then(function (res) {
+        if (!res || !res.ok) return res
+        return res.clone().json().then(function (data) {
+          if (!data || typeof data !== 'object') return res
+          if (isWait) {
+            var ext = externalPending()
+            if (ext && !data.pending) {
+              data.pending = { kind: ext.kind, id: ext.id, ts: ext.ts }
+              data.sessionName = ext.sessionName || data.sessionName
+            }
+            return jsonResponse(data)
+          }
+          var wb = STATE && STATE.lastTurn
+          var dshSeq = Number(data.seq) || 0
+          var wbSeq = wb ? Number(wb.seq) || 0 : 0
+          var dshNew = false
+          var wbNew = false
+          if (!inited) {
+            // 页面刚起：两边都以"当前值"为基线，不补播历史
+            inited = true
+            lastDshSeq = dshSeq
+            wbInited = !!wb
+            lastWbSeq = wbSeq
+          } else {
+            // 状态文件还没读到过：把"第一份真实状态"当基线，不当作新的一轮
+            // （否则每次开 DSH 都会为上一轮 WorkBuddy 回复误弹一次消耗泡）
+            if (wb && !wbInited) { wbInited = true; lastWbSeq = wbSeq }
+            if (dshSeq > lastDshSeq) { dshNew = true; lastDshSeq = dshSeq }
+            if (wbInited && wbSeq > lastWbSeq) { wbNew = true; lastWbSeq = wbSeq }
+          }
+          if (!dshNew && !wbNew) return jsonResponse(data)
+          if (wbNew) {
+            lastSource = String((STATE && STATE.source) || '').indexOf('-ai') >= 0 ? 'wb-ai' : 'wb'
+            data.turn = wb.turn == null ? null : wb.turn
+            data.amount = wb.amount == null ? null : wb.amount
+            data.tokens = wb.tokens == null ? null : wb.tokens
+          } else {
+            lastSource = 'dsh'
+          }
+          data.seq = nextSeq()
+          return jsonResponse(data)
+        }).catch(function () { return res })
+      })
+    }
+
+    // 把消耗泡里那行占位换成来源名。观察 body 而不是 root：
+    // root 是挂件挂载后才出现的，直接观察 documentElement 更省事；渲染频繁，做 40ms 合批。
+    var sweepTimer = null
+    function creditTotal(key) {
+      var sum = 0
+      try {
+        var s = STATE && STATE.summary && STATE.summary[key]
+        if (s && typeof s.credits === 'number') sum += s.credits
+        // 历史免费模型的一次性折算（backfill-estimate.mjs 写入）
+        var b = STATE && STATE.estimateBase && STATE.estimateBase[key]
+        if (typeof b === 'number') sum += b
+        // 之后每轮免费模型现算现加
+        var e = STATE && STATE.estimate && STATE.estimate[key]
+        if (typeof e === 'number') sum += e
+      } catch (err) {}
+      return sum
+    }
+    function fmtCredits(n) {
+      var v = Number(n) || 0
+      if (v >= 1000) return v.toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+      return v.toFixed(2)
+    }
+    function clockText() {
+      // 北京时间（挂件卡片里只显示一个时间点）
+      var d = new Date(Date.now() + 8 * 3600 * 1000)
+      var h = String(d.getUTCHours()).padStart(2, '0')
+      var m = String(d.getUTCMinutes()).padStart(2, '0')
+      return h + ':' + m
+    }
+    function sweepClient() {
+      sweepTimer = null
+      var root = document.querySelector('.dshwv-root')
+      if (!root) return
+      var rows = root.querySelectorAll('.dshwv-trow')
+      var label = SOURCE_LABELS[lastSource] || SOURCE_LABELS.dsh
+      for (var i = 0; i < rows.length; i++) {
+        var t = (rows[i].textContent || '').trim()
+        if (t === '{client}' || t === '新内容') {
+          try { rows[i].textContent = label } catch (err) {}
+        } else if (t === '{wbc_total}') {
+          try { rows[i].textContent = fmtCredits(creditTotal('cn')) } catch (err) {}
+        } else if (t === '{wba_total}') {
+          try { rows[i].textContent = fmtCredits(creditTotal('ai')) } catch (err) {}
+        } else if (t === '{clock}') {
+          try { rows[i].textContent = clockText() } catch (err) {}
+        }
+      }
+    }
+    function scheduleSweep() {
+      if (sweepTimer !== null) return
+      sweepTimer = setTimeout(sweepClient, 40)
+    }
+    try {
+      new MutationObserver(scheduleSweep).observe(document.documentElement, {
+        childList: true, subtree: true, characterData: true
+      })
+    } catch (err) {}
+    // 卡片上的时钟每 20 秒对齐一次（不靠挂件自己重绘）
+    setInterval(scheduleSweep, 20000)
+
+  })()
+  </script>
+
+  <script>
+  (function () {
+    // 角标默认只在"挂载失败"时出现（红点），方便你截图给我看。
+    // 想看绿点确认浮窗是活的：主进程给你的页面 URL 加 &dbg=1 即可。
+    window.__dshwOverlayDebug = /[?&]dbg=1\b/.test(location.search)
+    var badge = document.getElementById('dshw-overlay-badge')
+    function badgeState(kind) {
+      try {
+        if (!badge) return
+        if (kind === 'fail' || kind === 'error') { badge.className = 'dshw-fail'; return }
+        if (window.__dshwOverlayDebug) badge.className = 'dshw-ok'
+      } catch (err) {}
+    }
+
+    var reported = false
+    function report(kind, detail) {
+      if (reported) return
+      reported = true
+      badgeState(kind)
+      try {
+        if (window.dshWhaleOverlay && typeof window.dshWhaleOverlay.mountResult === 'function') {
+          window.dshWhaleOverlay.mountResult(kind, String(detail || ''))
+        }
+      } catch (err) {}
+    }
+    function mounted() {
+      try {
+        var root = document.querySelector('.dshwv-root')
+        return !!(root && typeof root.className === 'string' && root.className.indexOf('dshwv-root') >= 0)
+      } catch (err) { return false }
+    }
+    window.addEventListener('error', function (e) {
+      badgeState('error')
+      var detail = (e && e.message) || 'script error'
+      // 资源加载失败（script/img 加载不到）时，报出具体是哪个 URL，而不是笼统的 script error
+      if (e && e.target && e.target.tagName) {
+        var tag = String(e.target.tagName).toLowerCase()
+        var failedUrl = e.target.src || e.target.href || ''
+        detail = 'resource-load-failed ' + tag + ' ' + (failedUrl || '(no url)')
+        // 再 fetch 一次看具体状态码（走和 script 相同的 forwardWebRequest 路径）
+        if (failedUrl) {
+          try {
+            fetch(failedUrl, { method: 'GET' }).then(function (r) {
+              try { if (window.dshWhaleOverlay) window.dshWhaleOverlay.mountResult('error', 'diag HTTP status for ' + failedUrl + ' = ' + r.status) } catch (e2) {}
+            }).catch(function (e2) {
+              try { if (window.dshWhaleOverlay) window.dshWhaleOverlay.mountResult('error', 'diag fetch failed for ' + failedUrl + ' : ' + (e2 && e2.message)) } catch (e3) {}
+            })
+          } catch (e2) {}
+        }
+      }
+      try {
+        if (window.dshWhaleOverlay) {
+          window.dshWhaleOverlay.mountResult('error', detail)
+        }
+      } catch (err) {}
+    }, true)
+    // 单脚本加载失败（比如插件被禁用、路由拿不到）也要能看出来。
+    // 宿主机（/dsh-whale/* 路由的提供方）就绪可能很慢——启动风暴、网络超时重试都会拖延，
+    // 早先 10 次 ×2s / 20s 死线会把浮窗误杀。放宽到 25 次 ×2s / 50s，仍失败再撤。
+    var script = document.currentScript
+    var deadline = Date.now() + 50000
+    var timer = setInterval(function () {
+      if (mounted()) { clearInterval(timer); report('ok', 'mounted'); return }
+      if (Date.now() > deadline) { clearInterval(timer); report('fail', 'timeout waiting for .dshwv-root') }
+    }, 250)
+    window.__dshwOverlayMounted = mounted
+
+    // 动态加载 widget.js：浮窗创建早于 host 就绪，首次加载会 503，
+    // 失败就延迟 2 秒重试，最多 25 次（约 50 秒），host 就绪后自然成功。
+    var widgetAttempt = 0
+    function tryLoadWidget() {
+      if (mounted()) return
+      var s = document.createElement('script')
+      s.src = '/dsh-whale/widget.js'
+      s.onload = function () {
+        // 加载成功，widget.js 会自己挂载；由上面的 mounted() 轮询检测并 report('ok')
+      }
+      s.onerror = function () {
+        widgetAttempt++
+        if (widgetAttempt < 25) {
+          setTimeout(tryLoadWidget, 2000)
+        } else {
+          try { if (window.dshWhaleOverlay) window.dshWhaleOverlay.mountResult('error', 'widget.js load failed after 25 attempts') } catch (e) {}
+        }
+      }
+      document.body.appendChild(s)
+    }
+    tryLoadWidget()
+  })()
+  </script>
+</body>
+</html>

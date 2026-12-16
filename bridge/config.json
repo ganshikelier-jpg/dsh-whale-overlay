@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "label": "WorkBuddy",
+  "labelIntl": "WorkBuddy AI",
+  "idlePrompt": false,
+  "pendingTtlMs": 1200000,
+  "useCredits": true,
+  "creditDelayMs": 600,
+  "price": {
+    "inputPerMTok": 1,
+    "cacheReadPerMTok": 0.02,
+    "outputPerMTok": 4
+  },
+  "peakMultiplier": 2,
+  "peakWindows": [[9, 12], [14, 18]],
+  "beijingOffsetHours": 8,
+  "minTurnMs": 0
+}

@@ -1,0 +1,8 @@
+# local runtime artifacts (never commit)
+backup/
+work/
+*-log.txt
+install-log.txt
+uninstall-log.txt
+*.orig
+node_modules/
