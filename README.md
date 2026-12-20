@@ -1,4 +1,6 @@
 # dsh-whale-overlay
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 
 让 DSH 桌面版里的「小鲸鱼记账挂件」（`dsh-whale-widget`）**脱离 DSH 主窗口，变成一只独立悬浮在所有窗口之上、可拖到桌面任意角落的挂件**。
 
